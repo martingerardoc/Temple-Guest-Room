@@ -2,7 +2,8 @@ import { randomBytes } from "node:crypto";
 import type { Queryable } from "./db";
 import { AppError } from "./errors";
 import { getAvailability, roomsNeeded } from "./availability";
-import { reservationInput } from "./validation";
+import { reservationInput, updateInput, type ReservationInput } from "./validation";
+import { assertTransition } from "./status";
 
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no 0/O/1/I to avoid mix-ups
 
@@ -22,13 +23,10 @@ export async function listRoomCategories(db: Queryable) {
 }
 
 /**
- * Validates and saves a guest request as "pending". Call inside a transaction.
- * The request is saved even when rooms are not free: it is flagged for the manager
- * (is_available_on_submit = false) so alternatives can be offered. Only approval is blocked.
+ * Checks a validated request against its room category and availability.
+ * Shared by new requests and guest updates.
  */
-export async function createReservation(db: Queryable, raw: unknown) {
-  const input = reservationInput.parse(raw); // throws ZodError on invalid input
-
+async function checkRequest(db: Queryable, input: ReservationInput) {
   const { rows: categories } = await db.query(
     `SELECT id, name, gender_restriction, capacity_per_room, total_rooms
      FROM room_categories WHERE id = $1 AND is_active`,
@@ -56,7 +54,17 @@ export async function createReservation(db: Queryable, raw: unknown) {
     categoryId: input.category_id,
     guests: guestCount,
   });
-  const isAvailable = availability ? availability.available : false;
+  return { needed, isAvailable: availability ? availability.available : false };
+}
+
+/**
+ * Validates and saves a guest request as "pending". Call inside a transaction.
+ * The request is saved even when rooms are not free: it is flagged for the manager
+ * (is_available_on_submit = false) so alternatives can be offered. Only approval is blocked.
+ */
+export async function createReservation(db: Queryable, raw: unknown) {
+  const input = reservationInput.parse(raw); // throws ZodError on invalid input
+  const { needed, isAvailable } = await checkRequest(db, input);
 
   const { rows: guestRows } = await db.query(
     `INSERT INTO guests (full_name, email, phone) VALUES ($1, $2, $3)
@@ -103,4 +111,63 @@ export async function lookupReservation(db: Queryable, referenceCode: string, em
   );
   if (!rows[0]) throw new AppError(404, "No reservation found for that reference code and email.");
   return rows[0];
+}
+
+/**
+ * Lets a guest update a request after staff asked for more information.
+ * Only allowed while the status is info_requested. The request then returns to pending.
+ * Call inside a transaction.
+ */
+export async function updateReservationByGuest(db: Queryable, referenceCode: string, raw: unknown) {
+  const changes = updateInput.parse(raw);
+  const { rows } = await db.query(
+    `SELECT r.id, r.status, r.room_category_id, r.male_count, r.female_count, r.guest_notes,
+            to_char(r.arrival_date, 'YYYY-MM-DD') AS arrival_date,
+            to_char(r.departure_date, 'YYYY-MM-DD') AS departure_date,
+            g.id AS guest_id, g.full_name, g.email, g.phone
+     FROM reservations r
+     JOIN guests g ON g.id = r.guest_id
+     WHERE r.reference_code = $1 AND lower(g.email) = lower($2)
+     FOR UPDATE OF r`,
+    [referenceCode.toUpperCase(), changes.email],
+  );
+  const row = rows[0];
+  if (!row) throw new AppError(404, "No reservation found for that reference code and email.");
+  if (row.status !== "info_requested") {
+    throw new AppError(400, "This request can only be updated after staff ask for more information.");
+  }
+  assertTransition(row.status, "pending");
+
+  const { email: _email, ...fields } = changes;
+  const merged = reservationInput.parse({
+    full_name: row.full_name,
+    email: row.email,
+    phone: row.phone,
+    category_id: row.room_category_id,
+    arrival_date: row.arrival_date,
+    departure_date: row.departure_date,
+    male_count: row.male_count,
+    female_count: row.female_count,
+    guest_notes: row.guest_notes ?? undefined,
+    ...fields,
+  });
+  const { needed, isAvailable } = await checkRequest(db, merged);
+
+  await db.query(`UPDATE guests SET full_name = $2, phone = $3 WHERE id = $1`, [
+    row.guest_id, merged.full_name, merged.phone,
+  ]);
+  // The earlier decision is cleared so staff review the updated request from scratch.
+  await db.query(
+    `UPDATE reservations
+     SET room_category_id = $2, arrival_date = $3, departure_date = $4,
+         male_count = $5, female_count = $6, rooms_needed = $7,
+         is_available_on_submit = $8, guest_notes = $9,
+         status = 'pending', decided_by = NULL, decided_at = NULL, decision_note = NULL
+     WHERE id = $1`,
+    [
+      row.id, merged.category_id, merged.arrival_date, merged.departure_date,
+      merged.male_count, merged.female_count, needed, isAvailable, merged.guest_notes ?? null,
+    ],
+  );
+  return { reference_code: referenceCode.toUpperCase(), status: "pending", is_available: isAvailable };
 }

@@ -9,7 +9,7 @@
     "lint": "eslint",
     "db:migrate": "node --env-file=.env scripts/migrate.mjs",
     "db:seed": "node --env-file=.env scripts/seed.mjs",
-    "test": "tsx --test tests/reservations.test.ts tests/status.test.ts"
+    "test": "tsx --test tests/reservations.test.ts tests/status.test.ts tests/admin.test.ts"
   },
   "dependencies": {
     "next": "16.4.6",

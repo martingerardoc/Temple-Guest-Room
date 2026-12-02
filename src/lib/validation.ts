@@ -27,8 +27,7 @@ function checkDates(
   }
 }
 
-export const reservationInput = z
-  .object({
+export const reservationFields = z.object({
     full_name: z.string().trim().min(2, "Full name is required").max(120),
     email: z.string().trim().toLowerCase().email("Enter a valid email").max(254),
     phone: z
@@ -43,13 +42,14 @@ export const reservationInput = z
     male_count: z.number().int().min(0).max(100),
     female_count: z.number().int().min(0).max(100),
     guest_notes: z.string().trim().max(500).optional(),
-  })
-  .superRefine((value, ctx) => {
-    if (value.male_count + value.female_count < 1) {
-      ctx.addIssue({ code: "custom", path: ["male_count"], message: "At least one guest is required" });
-    }
-    checkDates(value, ctx);
-  });
+});
+
+export const reservationInput = reservationFields.superRefine((value, ctx) => {
+  if (value.male_count + value.female_count < 1) {
+    ctx.addIssue({ code: "custom", path: ["male_count"], message: "At least one guest is required" });
+  }
+  checkDates(value, ctx);
+});
 
 export type ReservationInput = z.infer<typeof reservationInput>;
 
@@ -73,3 +73,39 @@ export const lookupQuery = z.object({
   reference_code: z.string().trim().toUpperCase().min(4).max(20),
   email: z.string().trim().toLowerCase().email(),
 });
+
+/** Guest update: the email proves who is asking; every other field is optional. */
+export const updateInput = reservationFields
+  .partial()
+  .extend({ email: z.string().trim().toLowerCase().email("Enter a valid email") });
+
+export const reservationStatusFilter = z.enum([
+  "pending",
+  "info_requested",
+  "approved",
+  "declined",
+  "cancelled",
+]);
+
+export const adminListQuery = z.object({
+  status: reservationStatusFilter.optional(),
+  from: isoDate.optional(),
+  to: isoDate.optional(),
+});
+
+export const reservationId = z.string().uuid("Invalid reservation id");
+
+export const statusActionInput = z
+  .object({
+    action: z.enum(["approve", "decline", "request_info", "cancel"]),
+    note: z.string().trim().max(500).optional(),
+  })
+  .superRefine((value, ctx) => {
+    if ((value.action === "decline" || value.action === "request_info") && !value.note) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["note"],
+        message: "A note is required to decline or to request more information",
+      });
+    }
+  });
