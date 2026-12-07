@@ -97,8 +97,13 @@ export default function Home() {
   const [form, setForm] = useState<ReservationForm>(emptyForm);
   const [categories, setCategories] = useState<RoomCategory[]>([]);
   const [calendar, setCalendar] = useState<CalendarCategory[]>([]);
-  const [calendarMonth, setCalendarMonth] = useState("2000-01");
-  const [today, setToday] = useState("");
+
+  const [calendarMonth, setCalendarMonth] = useState(() =>
+    monthString(new Date()),
+  );
+
+  const [today] = useState(() => localDateString(new Date()));
+
   const [availability, setAvailability] = useState<AvailabilityCategory | null>(
     null,
   );
@@ -149,12 +154,7 @@ export default function Home() {
   }, [calendarMonth]);
 
   const loadCalendar = useCallback(async () => {
-    if (!calendarMonth) return;
-
-    if (!form.category_id) {
-      setCalendar([]);
-      return;
-    }
+    if (!calendarMonth || !form.category_id) return;
 
     setLoadingCalendar(true);
 
@@ -183,13 +183,6 @@ export default function Home() {
       setLoadingCalendar(false);
     }
   }, [calendarMonth, form.category_id]);
-
-  useEffect(() => {
-    const now = new Date();
-
-    setToday(localDateString(now));
-    setCalendarMonth(monthString(now));
-  }, []);
 
   useEffect(() => {
     async function loadCategories() {
@@ -228,9 +221,53 @@ export default function Home() {
     void loadCategories();
   }, []);
 
+  const [calendarRefresh, setCalendarRefresh] = useState(0);
+
   useEffect(() => {
-    void loadCalendar();
-  }, [loadCalendar]);
+    if (!calendarMonth || !form.category_id) return;
+
+    const controller = new AbortController();
+
+    async function fetchCalendar() {
+      setLoadingCalendar(true);
+
+      try {
+        const params = new URLSearchParams({
+          month: calendarMonth,
+          category_id: form.category_id,
+        });
+
+        const response = await fetch(`/api/availability/calendar?${params}`, {
+          signal: controller.signal,
+        });
+
+        const payload = await response.json();
+
+        if (!response.ok) {
+          throw new Error(
+            parseError(payload, "Could not load the availability calendar."),
+          );
+        }
+
+        setCalendar(payload.categories ?? []);
+      } catch (err) {
+        if (err instanceof Error && err.name === "AbortError") return;
+
+        setCalendar([]);
+        setError(
+          err instanceof Error ? err.message : "Could not load the calendar.",
+        );
+      } finally {
+        if (!controller.signal.aborted) {
+          setLoadingCalendar(false);
+        }
+      }
+    }
+
+    void fetchCalendar();
+
+    return () => controller.abort();
+  }, [calendarMonth, form.category_id, calendarRefresh]);
 
   useEffect(() => {
     if (
@@ -240,7 +277,6 @@ export default function Home() {
       form.departure_date <= form.arrival_date ||
       guestCount < 1
     ) {
-      setAvailability(null);
       return;
     }
 
@@ -260,6 +296,7 @@ export default function Home() {
         const response = await fetch(`/api/availability?${params}`, {
           signal: controller.signal,
         });
+
         const payload = await response.json();
 
         if (!response.ok) {
@@ -661,12 +698,10 @@ export default function Home() {
                     min={today}
                     value={form.arrival_date}
                     onChange={(event) => {
-                      updateForm("arrival_date", event.target.value);
+                      const value = event.target.value;
+                      updateForm("arrival_date", value);
 
-                      if (
-                        form.departure_date &&
-                        event.target.value >= form.departure_date
-                      ) {
+                      if (form.departure_date && value >= form.departure_date) {
                         updateForm("departure_date", "");
                       }
                     }}
@@ -690,7 +725,6 @@ export default function Home() {
                   />
                 </label>
               </div>
-
               {checkingAvailability && (
                 <p className="mt-3 text-sm text-stone-500">
                   Checking availability…
@@ -848,17 +882,17 @@ export default function Home() {
 
               <div className="mt-5 flex flex-wrap gap-x-4 gap-y-2 text-xs text-stone-600">
                 <span className="inline-flex items-center gap-1.5">
-                  <span className="h-3 w-3 rounded-full bg-green-200" />{" "}
+                  <span className="h-3 w-3 rounded-full bg-green-200" />
                   Available
                 </span>
 
                 <span className="inline-flex items-center gap-1.5">
-                  <span className="h-3 w-3 rounded-full bg-amber-200" /> Limited
-                  / unavailable
+                  <span className="h-3 w-3 rounded-full bg-amber-200" />
+                  Limited / unavailable
                 </span>
 
                 <span className="inline-flex items-center gap-1.5">
-                  <span className="h-3 w-3 rounded-full bg-amber-800" />{" "}
+                  <span className="h-3 w-3 rounded-full bg-amber-800" />
                   Selected
                 </span>
               </div>
