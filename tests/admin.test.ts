@@ -30,17 +30,38 @@ const request = (over: Record<string, unknown> = {}) => ({
 });
 
 async function idOf(referenceCode: string): Promise<string> {
-  const { rows } = await db.query<any>("SELECT id FROM reservations WHERE reference_code = $1", [referenceCode]);
-  return rows[0].id;
+  const { rows } = await db.query<{ id: string }>(
+    "SELECT id FROM reservations WHERE reference_code = $1",
+    [referenceCode],
+  );
+
+  const reservation = rows[0];
+
+  if (!reservation) {
+    throw new Error(`Reservation not found: ${referenceCode}`);
+  }
+
+  return reservation.id;
 }
 
 const isStatus = (status: number) => (e: unknown) => e instanceof AppError && e.status === status;
 
 before(async () => {
   await db.exec(readFileSync("db/migrations/001_init.sql", "utf8"));
-  await db.exec(readFileSync("db/seed.sql", "utf8"));
-  const { rows } = await db.query<any>("SELECT id FROM room_categories WHERE gender_restriction = 'male'");
-  menId = rows[0].id;
+await db.exec(readFileSync("db/migrations/002_user_management.sql", "utf8"));
+await db.exec(readFileSync("db/seed.sql", "utf8"));
+
+  const { rows } = await db.query<{ id: string }>(
+    "SELECT id FROM room_categories WHERE gender_restriction = 'male'",
+  );
+
+  const menCategory = rows[0];
+
+  if (!menCategory) {
+    throw new Error("Men's room category was not found in the test database.");
+  }
+
+  menId = menCategory.id;
 });
 
 test("approve records the decision and uses up rooms", async () => {
@@ -123,7 +144,7 @@ test("guest updates are validated", async () => {
 test("admin list filters by status", async () => {
   const approved = await listReservationsForAdmin(db, { status: "approved" });
   assert.ok(approved.length >= 1);
-  assert.ok(approved.every((r: any) => r.status === "approved"));
+  assert.ok(approved.every((r) => r.status === "approved"));
   const all = await listReservationsForAdmin(db, {});
   assert.ok(all.length > approved.length);
   assert.ok(all[0].full_name && all[0].category_name);

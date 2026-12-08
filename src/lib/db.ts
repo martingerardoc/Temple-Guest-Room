@@ -1,11 +1,14 @@
-import { Pool, types } from "pg";
+import { Pool, types, type QueryResultRow } from "pg";
 
 // Return DATE columns as plain "YYYY-MM-DD" strings (not JS Date objects)
 types.setTypeParser(1082, (value: string) => value);
 
 /** Anything that can run a query: the pool, a transaction client, or a test database. */
 export interface Queryable {
-  query(text: string, params?: unknown[]): Promise<{ rows: any[] }>;
+  query<T extends QueryResultRow = QueryResultRow>(
+    text: string,
+    params?: unknown[],
+  ): Promise<{ rows: T[] }>;
 }
 
 const globalForPool = globalThis as unknown as { pgPool?: Pool };

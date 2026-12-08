@@ -97,21 +97,44 @@ export async function createReservation(db: Queryable, raw: unknown) {
 }
 
 /** Lets a guest check a request. The email must match the one used on the request. */
-export async function lookupReservation(db: Queryable, referenceCode: string, email: string) {
+
+export async function lookupReservation(
+  db: Queryable,
+  referenceCode: string,
+  email: string,
+) {
   const { rows } = await db.query(
-    `SELECT r.reference_code, r.status,
-            to_char(r.arrival_date, 'YYYY-MM-DD') AS arrival_date,
-            to_char(r.departure_date, 'YYYY-MM-DD') AS departure_date,
-            r.male_count, r.female_count, rc.name AS category_name, r.decision_note
+    `SELECT
+       r.reference_code,
+       r.status,
+       to_char(r.arrival_date, 'YYYY-MM-DD') AS arrival_date,
+       to_char(r.departure_date, 'YYYY-MM-DD') AS departure_date,
+       r.male_count,
+       r.female_count,
+       r.room_category_id AS category_id,
+       rc.name AS category_name,
+       r.decision_note,
+       r.guest_notes,
+       g.full_name,
+       g.phone
      FROM reservations r
      JOIN guests g ON g.id = r.guest_id
      JOIN room_categories rc ON rc.id = r.room_category_id
-     WHERE r.reference_code = $1 AND lower(g.email) = lower($2)`,
+     WHERE r.reference_code = $1
+       AND lower(g.email) = lower($2)`,
     [referenceCode, email],
   );
-  if (!rows[0]) throw new AppError(404, "No reservation found for that reference code and email.");
+
+  if (!rows[0]) {
+    throw new AppError(
+      404,
+      "No reservation found for that reference code and email.",
+    );
+  }
+
   return rows[0];
 }
+
 
 /**
  * Lets a guest update a request after staff asked for more information.
@@ -139,6 +162,7 @@ export async function updateReservationByGuest(db: Queryable, referenceCode: str
   assertTransition(row.status, "pending");
 
   const { email: _email, ...fields } = changes;
+  void _email;
   const merged = reservationInput.parse({
     full_name: row.full_name,
     email: row.email,

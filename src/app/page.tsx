@@ -1,6 +1,13 @@
+﻿
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  useEffect,
+  useMemo,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import type { FormEvent } from "react";
 
 type RoomCategory = {
   id: string;
@@ -13,7 +20,7 @@ type RoomCategory = {
 type CalendarDay = {
   date: string;
   rooms_left: number;
-  status: "available" | "unavailable";
+  status: "available" | "limited" | "unavailable";
 };
 
 type CalendarCategory = {
@@ -25,7 +32,11 @@ type CalendarCategory = {
 type AvailabilityCategory = {
   category_id: string;
   name: string;
+  capacity_per_room: number;
+  total_rooms: number;
   rooms_left: number;
+  rooms_occupied: number;
+  available_places: number;
   rooms_needed: number;
   available: boolean;
 };
@@ -48,6 +59,18 @@ type ReservationForm = {
   guest_notes: string;
 };
 
+type CalendarResult = {
+  key: string;
+  categories: CalendarCategory[];
+  error?: string;
+};
+
+type AvailabilityResult = {
+  key: string;
+  category: AvailabilityCategory | null;
+  error?: string;
+};
+
 const emptyForm: ReservationForm = {
   full_name: "",
   email: "",
@@ -64,13 +87,52 @@ function localDateString(date: Date): string {
   const year = date.getFullYear();
   const month = String(date.getMonth() + 1).padStart(2, "0");
   const day = String(date.getDate()).padStart(2, "0");
+
   return `${year}-${month}-${day}`;
+}
+
+// Provides a stable subscription for the current browser date.
+function subscribeToDate() {
+  return () => {};
+}
+
+// This function runs in the browser.
+function getClientToday(): string {
+  return localDateString(new Date());
+}
+
+// This function runs during server rendering and hydration.
+function getServerToday(): string {
+  return "";
 }
 
 function monthString(date: Date): string {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}`;
 }
 
+function formatAvailabilityDateRange(arrivalDate: string, departureDate: string): string {
+  const arrival = new Date(`${arrivalDate}T12:00:00`);
+  const departure = new Date(`${departureDate}T12:00:00`);
+
+  if (
+    arrival.getFullYear() === departure.getFullYear() &&
+    arrival.getMonth() === departure.getMonth()
+  ) {
+    const month = new Intl.DateTimeFormat("en-US", {
+      month: "long",
+    }).format(arrival);
+
+    return `${month} ${arrival.getDate()}–${departure.getDate()}`;
+  }
+
+  const formatDate = new Intl.DateTimeFormat("en-US", {
+    month: "long",
+    day: "numeric",
+    year: arrival.getFullYear() === departure.getFullYear() ? undefined : "numeric",
+  });
+
+  return `${formatDate.format(arrival)}–${formatDate.format(departure)}`;
+}
 function parseError(payload: unknown, fallback: string): string {
   if (
     payload &&
@@ -96,21 +158,27 @@ function parseError(payload: unknown, fallback: string): string {
 export default function Home() {
   const [form, setForm] = useState<ReservationForm>(emptyForm);
   const [categories, setCategories] = useState<RoomCategory[]>([]);
-  const [calendar, setCalendar] = useState<CalendarCategory[]>([]);
 
-  const [calendarMonth, setCalendarMonth] = useState(() =>
-    monthString(new Date()),
+  // Read today's date without accessing the current time during prerendering.
+  const today = useSyncExternalStore(
+    subscribeToDate,
+    getClientToday,
+    getServerToday,
   );
 
-  const [today] = useState(() => localDateString(new Date()));
+  // The selected month overrides the current month after calendar navigation.
+  const [selectedCalendarMonth, setSelectedCalendarMonth] = useState("");
 
-  const [availability, setAvailability] = useState<AvailabilityCategory | null>(
-    null,
-  );
+  const calendarMonth =
+    selectedCalendarMonth || (today ? today.slice(0, 7) : "");
+
+  const [calendarResult, setCalendarResult] =
+    useState<CalendarResult | null>(null);
+
+  const [availabilityResult, setAvailabilityResult] =
+    useState<AvailabilityResult | null>(null);
 
   const [loadingCategories, setLoadingCategories] = useState(true);
-  const [loadingCalendar, setLoadingCalendar] = useState(false);
-  const [checkingAvailability, setCheckingAvailability] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   const [error, setError] = useState("");
@@ -123,73 +191,100 @@ export default function Home() {
     [categories, form.category_id],
   );
 
+  // Calendar request state is tied to the selected month and category.
+  const calendarKey = `${calendarMonth}|${form.category_id}`;
+
+  const calendarIsCurrent = calendarResult?.key === calendarKey;
+
+  const calendarError = calendarIsCurrent
+    ? calendarResult.error
+    : undefined;
+
+  const loadingCalendar =
+    Boolean(form.category_id && calendarMonth) && !calendarIsCurrent;
+
   const calendarDays = useMemo(() => {
+    if (!calendarIsCurrent || !calendarResult) {
+      return [];
+    }
+
     return (
-      calendar.find((item) => item.category_id === form.category_id)?.days ?? []
+      calendarResult.categories.find(
+        (item) => item.category_id === form.category_id,
+      )?.days ?? []
     );
-  }, [calendar, form.category_id]);
+  }, [calendarIsCurrent, calendarResult, form.category_id]);
 
   const calendarDaysByDate = useMemo(
     () => new Map(calendarDays.map((day) => [day.date, day])),
     [calendarDays],
   );
 
+  // Availability request state is tied to the current form values.
+  const hasValidAvailabilityRequest = Boolean(
+    form.category_id &&
+      form.arrival_date &&
+      form.departure_date &&
+      form.departure_date > form.arrival_date,
+  );
+
+  const availabilityKey = hasValidAvailabilityRequest
+    ? `${form.category_id}|${form.arrival_date}|${form.departure_date}|${guestCount}`
+    : "";
+
+  const availabilityIsCurrent =
+    hasValidAvailabilityRequest &&
+    availabilityResult?.key === availabilityKey;
+
+  const availability = availabilityIsCurrent
+    ? availabilityResult.category
+    : null;
+
+  const availabilityError = availabilityIsCurrent
+    ? availabilityResult.error
+    : undefined;
+
+  const checkingAvailability =
+    hasValidAvailabilityRequest && !availabilityIsCurrent;
+
   const firstDayOffset = useMemo(() => {
+    if (!calendarMonth) return 0;
+
     const [year, month] = calendarMonth.split("-").map(Number);
     const weekday = new Date(year, month - 1, 1).getDay();
+
     return (weekday + 6) % 7;
   }, [calendarMonth]);
 
   const daysInMonth = useMemo(() => {
+    if (!calendarMonth) return 0;
+
     const [year, month] = calendarMonth.split("-").map(Number);
+
     return new Date(year, month, 0).getDate();
   }, [calendarMonth]);
 
   const monthLabel = useMemo(() => {
+    if (!calendarMonth) return "";
+
     const [year, month] = calendarMonth.split("-").map(Number);
+
     return new Date(year, month - 1, 1).toLocaleDateString("en-US", {
       month: "long",
       year: "numeric",
     });
   }, [calendarMonth]);
 
-  const loadCalendar = useCallback(async () => {
-    if (!calendarMonth || !form.category_id) return;
-
-    setLoadingCalendar(true);
-
-    try {
-      const params = new URLSearchParams({
-        month: calendarMonth,
-        category_id: form.category_id,
-      });
-
-      const response = await fetch(`/api/availability/calendar?${params}`);
-      const payload = await response.json();
-
-      if (!response.ok) {
-        throw new Error(
-          parseError(payload, "Could not load the availability calendar."),
-        );
-      }
-
-      setCalendar(payload.categories ?? []);
-    } catch (err) {
-      setCalendar([]);
-      setError(
-        err instanceof Error ? err.message : "Could not load the calendar.",
-      );
-    } finally {
-      setLoadingCalendar(false);
-    }
-  }, [calendarMonth, form.category_id]);
-
+  // Load room categories.
   useEffect(() => {
-    async function loadCategories() {
-      setLoadingCategories(true);
+    const controller = new AbortController();
 
+    async function loadCategories() {
       try {
-        const response = await fetch("/api/room-categories");
+        const response = await fetch("/api/room-categories", {
+          signal: controller.signal,
+        });
+
         const payload = await response.json();
 
         if (!response.ok) {
@@ -198,7 +293,10 @@ export default function Home() {
           );
         }
 
+        if (controller.signal.aborted) return;
+
         const result = payload as RoomCategory[];
+
         setCategories(result);
 
         if (result.length > 0) {
@@ -208,58 +306,75 @@ export default function Home() {
           }));
         }
       } catch (err) {
-        setError(
-          err instanceof Error
-            ? err.message
-            : "Could not load room categories.",
-        );
+        if (err instanceof Error && err.name === "AbortError") return;
+
+        if (!controller.signal.aborted) {
+          setError(
+            err instanceof Error
+              ? err.message
+              : "Could not load room categories.",
+          );
+        }
       } finally {
-        setLoadingCategories(false);
+        if (!controller.signal.aborted) {
+          setLoadingCategories(false);
+        }
       }
     }
 
     void loadCategories();
+
+    return () => controller.abort();
   }, []);
 
-  const [calendarRefresh, setCalendarRefresh] = useState(0);
-
+  // Load the calendar for the currently selected category and month.
   useEffect(() => {
-    if (!calendarMonth || !form.category_id) return;
+    if (!form.category_id || !calendarMonth) return;
 
     const controller = new AbortController();
+    const requestKey = `${calendarMonth}|${form.category_id}`;
 
     async function fetchCalendar() {
-      setLoadingCalendar(true);
-
       try {
         const params = new URLSearchParams({
           month: calendarMonth,
           category_id: form.category_id,
         });
 
-        const response = await fetch(`/api/availability/calendar?${params}`, {
-          signal: controller.signal,
-        });
+        const response = await fetch(
+          `/api/availability/calendar?${params}`,
+          { signal: controller.signal },
+        );
 
         const payload = await response.json();
 
         if (!response.ok) {
           throw new Error(
-            parseError(payload, "Could not load the availability calendar."),
+            parseError(
+              payload,
+              "Could not load the availability calendar.",
+            ),
           );
         }
 
-        setCalendar(payload.categories ?? []);
+        if (!controller.signal.aborted) {
+          setCalendarResult({
+            key: requestKey,
+            categories: payload.categories ?? [],
+          });
+        }
       } catch (err) {
         if (err instanceof Error && err.name === "AbortError") return;
 
-        setCalendar([]);
-        setError(
-          err instanceof Error ? err.message : "Could not load the calendar.",
-        );
-      } finally {
         if (!controller.signal.aborted) {
-          setLoadingCalendar(false);
+          setCalendarResult({
+            key: requestKey,
+            categories: [],
+            error:
+              err instanceof Error
+                ? err.message
+                : "Could not load the calendar.",
+          });
         }
       }
     }
@@ -267,31 +382,26 @@ export default function Home() {
     void fetchCalendar();
 
     return () => controller.abort();
-  }, [calendarMonth, form.category_id, calendarRefresh]);
+  }, [calendarMonth, form.category_id]);
 
+  // Check availability whenever the category, dates, or guest count changes.
   useEffect(() => {
-    if (
-      !form.category_id ||
-      !form.arrival_date ||
-      !form.departure_date ||
-      form.departure_date <= form.arrival_date ||
-      guestCount < 1
-    ) {
-      return;
-    }
+    if (!hasValidAvailabilityRequest) return;
 
     const controller = new AbortController();
+    const requestKey = availabilityKey;
 
     async function checkAvailability() {
-      setCheckingAvailability(true);
-
       try {
         const params = new URLSearchParams({
           arrival: form.arrival_date,
           departure: form.departure_date,
           category_id: form.category_id,
-          guests: String(guestCount),
         });
+
+        if (guestCount > 0) {
+          params.set("guests", String(guestCount));
+        }
 
         const response = await fetch(`/api/availability?${params}`, {
           signal: controller.signal,
@@ -300,17 +410,32 @@ export default function Home() {
         const payload = await response.json();
 
         if (!response.ok) {
-          throw new Error(parseError(payload, "Could not check availability."));
+          throw new Error(
+            parseError(payload, "Could not check availability."),
+          );
         }
 
-        const result = (payload.categories ?? []) as AvailabilityCategory[];
-        setAvailability(result[0] ?? null);
+        const result = (payload.categories ??
+          []) as AvailabilityCategory[];
+
+        if (!controller.signal.aborted) {
+          setAvailabilityResult({
+            key: requestKey,
+            category: result[0] ?? null,
+          });
+        }
       } catch (err) {
         if (err instanceof Error && err.name === "AbortError") return;
-        setAvailability(null);
-      } finally {
+
         if (!controller.signal.aborted) {
-          setCheckingAvailability(false);
+          setAvailabilityResult({
+            key: requestKey,
+            category: null,
+            error:
+              err instanceof Error
+                ? err.message
+                : "Could not check availability.",
+          });
         }
       }
     }
@@ -318,19 +443,30 @@ export default function Home() {
     void checkAvailability();
 
     return () => controller.abort();
-  }, [form.category_id, form.arrival_date, form.departure_date, guestCount]);
+  }, [
+    availabilityKey,
+    hasValidAvailabilityRequest,
+    form.category_id,
+    form.arrival_date,
+    form.departure_date,
+    guestCount,
+  ]);
 
   function updateForm<K extends keyof ReservationForm>(
     key: K,
     value: ReservationForm[K],
   ) {
-    setForm((current) => ({ ...current, [key]: value }));
+    setForm((current) => ({
+      ...current,
+      [key]: value,
+    }));
+
     setError("");
     setSuccess(null);
   }
 
   function chooseCalendarDate(date: string) {
-    if (!today || date < today) return;
+    if (date < today) return;
 
     setError("");
     setSuccess(null);
@@ -345,6 +481,7 @@ export default function Home() {
         arrival_date: date,
         departure_date: "",
       }));
+
       return;
     }
 
@@ -355,20 +492,41 @@ export default function Home() {
   }
 
   function changeMonth(amount: number) {
+    if (!calendarMonth) return;
+
     const [year, month] = calendarMonth.split("-").map(Number);
     const nextMonth = new Date(year, month - 1 + amount, 1);
-    setCalendarMonth(monthString(nextMonth));
+
+    setSelectedCalendarMonth(monthString(nextMonth));
   }
 
   function validateForm(): string | null {
-    if (!form.full_name.trim()) return "Please enter your full name.";
-    if (!form.email.trim()) return "Please enter your email address.";
-    if (!form.phone.trim()) return "Please enter your phone number.";
-    if (!form.category_id) return "Please select a room category.";
-    if (guestCount < 1) return "Please enter at least one guest.";
+    if (!form.full_name.trim()) {
+      return "Please enter your full name.";
+    }
+
+    if (!form.email.trim()) {
+      return "Please enter your email address.";
+    }
+
+    if (!form.phone.trim()) {
+      return "Please enter your phone number.";
+    }
+
+    if (!form.category_id) {
+      return "Please select a room category.";
+    }
+
+    if (guestCount < 1) {
+      return "Please enter at least one guest.";
+    }
 
     if (!form.arrival_date || !form.departure_date) {
       return "Please select both arrival and departure dates.";
+    }
+
+    if (!today) {
+      return "Please wait while the reservation form initializes.";
     }
 
     if (form.arrival_date < today) {
@@ -396,7 +554,8 @@ export default function Home() {
     if (
       selectedCategory &&
       guestCount >
-        selectedCategory.total_rooms * selectedCategory.capacity_per_room
+        selectedCategory.total_rooms *
+          selectedCategory.capacity_per_room
     ) {
       return "The number of guests exceeds the maximum capacity of this category.";
     }
@@ -404,10 +563,8 @@ export default function Home() {
     return null;
   }
 
-  async function submitReservation(event: React.FormEvent<HTMLFormElement>) {
+  async function submitReservation(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-
-    if (!today) return;
 
     setError("");
     setSuccess(null);
@@ -424,7 +581,9 @@ export default function Home() {
     try {
       const response = await fetch("/api/reservations", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+        },
         body: JSON.stringify({
           ...form,
           full_name: form.full_name.trim(),
@@ -444,7 +603,6 @@ export default function Home() {
 
       setSuccess(payload as ReservationResponse);
       setForm(emptyForm);
-      setAvailability(null);
     } catch (err) {
       setError(
         err instanceof Error
@@ -456,13 +614,14 @@ export default function Home() {
     }
   }
 
-  const restrictionLabel = (
+  function restrictionLabel(
     restriction: RoomCategory["gender_restriction"],
-  ) => {
+  ) {
     if (restriction === "male") return "Men";
     if (restriction === "female") return "Women";
+
     return "All guests";
-  };
+  }
 
   return (
     <main className="min-h-screen bg-stone-50 text-stone-900">
@@ -472,6 +631,7 @@ export default function Home() {
             <p className="text-xs font-semibold uppercase tracking-[0.2em] text-amber-800">
               Temple Guest Rooms
             </p>
+
             <h1 className="mt-1 text-xl font-semibold sm:text-2xl">
               Guest room reservation
             </h1>
@@ -489,12 +649,14 @@ export default function Home() {
             <p className="text-sm font-medium text-amber-800">
               Reservation request
             </p>
+
             <h2 className="mt-1 text-2xl font-semibold">
               Tell us about your stay
             </h2>
+
             <p className="mt-2 text-sm leading-6 text-stone-600">
-              Complete the form to send your request. A request is not confirmed
-              until it has been reviewed by temple staff.
+              Complete the form to send your request. A request is not
+              confirmed until it has been reviewed by temple staff.
             </p>
           </div>
 
@@ -503,19 +665,25 @@ export default function Home() {
               role="status"
               className="mb-6 rounded-xl border border-green-200 bg-green-50 p-4 text-sm text-green-900"
             >
-              <h3 className="font-semibold">Your request was submitted.</h3>
+              <h3 className="font-semibold">
+                Your request was submitted.
+              </h3>
+
               <p className="mt-1">
                 Reference code:{" "}
-                <span className="font-bold">{success.reference_code}</span>
+                <span className="font-bold">
+                  {success.reference_code}
+                </span>
               </p>
+
               <p className="mt-1">
                 Status: {success.status}. Please keep your reference code.
               </p>
 
               {!success.is_available && (
                 <p className="mt-2">
-                  The requested dates may not have enough rooms available. Staff
-                  will review your request and may contact you with
+                  The requested dates may not have enough rooms available.
+                  Staff will review your request and may contact you with
                   alternatives.
                 </p>
               )}
@@ -541,6 +709,7 @@ export default function Home() {
                 <span className="mb-1.5 block text-sm font-medium">
                   Full name
                 </span>
+
                 <input
                   required
                   minLength={2}
@@ -560,6 +729,7 @@ export default function Home() {
                   <span className="mb-1.5 block text-sm font-medium">
                     Email address
                   </span>
+
                   <input
                     required
                     type="email"
@@ -578,6 +748,7 @@ export default function Home() {
                   <span className="mb-1.5 block text-sm font-medium">
                     Phone number
                   </span>
+
                   <input
                     required
                     type="tel"
@@ -596,12 +767,15 @@ export default function Home() {
             </fieldset>
 
             <div className="border-t border-stone-200 pt-6">
-              <h3 className="mb-4 text-base font-semibold">Room and guests</h3>
+              <h3 className="mb-4 text-base font-semibold">
+                Room and guests
+              </h3>
 
               <label className="block">
                 <span className="mb-1.5 block text-sm font-medium">
                   Room category
                 </span>
+
                 <select
                   required
                   value={form.category_id}
@@ -609,10 +783,12 @@ export default function Home() {
                     updateForm("category_id", event.target.value)
                   }
                   className="form-input"
-                  disabled={loadingCategories || categories.length === 0}
+                  disabled={
+                    loadingCategories || categories.length === 0
+                  }
                 >
                   {loadingCategories && (
-                    <option value="">Loading categories…</option>
+                    <option value="">Loading categories...</option>
                   )}
 
                   {!loadingCategories && categories.length === 0 && (
@@ -621,7 +797,7 @@ export default function Home() {
 
                   {categories.map((category) => (
                     <option key={category.id} value={category.id}>
-                      {category.name} —{" "}
+                      {category.name} -{" "}
                       {restrictionLabel(category.gender_restriction)}
                     </option>
                   ))}
@@ -629,14 +805,18 @@ export default function Home() {
 
                 {selectedCategory && (
                   <span className="mt-1.5 block text-xs text-stone-500">
-                    Up to {selectedCategory.capacity_per_room} guests per room.
+                    Up to {selectedCategory.capacity_per_room} guests per
+                    room.
                   </span>
                 )}
               </label>
 
               <div className="mt-4 grid gap-4 sm:grid-cols-2">
                 <label className="block">
-                  <span className="mb-1.5 block text-sm font-medium">Men</span>
+                  <span className="mb-1.5 block text-sm font-medium">
+                    Men
+                  </span>
+
                   <input
                     type="number"
                     min={0}
@@ -657,6 +837,7 @@ export default function Home() {
                   <span className="mb-1.5 block text-sm font-medium">
                     Women
                   </span>
+
                   <input
                     type="number"
                     min={0}
@@ -679,31 +860,42 @@ export default function Home() {
               </p>
 
               <p className="mt-1 text-xs text-stone-500">
-                If your group needs both men’s and women’s rooms, submit a
-                separate request for each category.
+                If your group needs both men&apos;s and women&apos;s rooms, submit a
+  separate request for each category.
               </p>
             </div>
 
             <div className="border-t border-stone-200 pt-6">
-              <h3 className="mb-4 text-base font-semibold">Dates of stay</h3>
+              <h3 className="mb-4 text-base font-semibold">
+                Dates of stay
+              </h3>
 
               <div className="grid gap-4 sm:grid-cols-2">
                 <label className="block">
                   <span className="mb-1.5 block text-sm font-medium">
                     Arrival
                   </span>
+
                   <input
                     required
                     type="date"
                     min={today}
                     value={form.arrival_date}
                     onChange={(event) => {
-                      const value = event.target.value;
-                      updateForm("arrival_date", value);
+                      const nextArrival = event.target.value;
 
-                      if (form.departure_date && value >= form.departure_date) {
-                        updateForm("departure_date", "");
-                      }
+                      setForm((current) => ({
+                        ...current,
+                        arrival_date: nextArrival,
+                        departure_date:
+                          current.departure_date &&
+                          nextArrival >= current.departure_date
+                            ? ""
+                            : current.departure_date,
+                      }));
+
+                      setError("");
+                      setSuccess(null);
                     }}
                     className="form-input"
                   />
@@ -713,6 +905,7 @@ export default function Home() {
                   <span className="mb-1.5 block text-sm font-medium">
                     Departure
                   </span>
+
                   <input
                     required
                     type="date"
@@ -725,24 +918,72 @@ export default function Home() {
                   />
                 </label>
               </div>
+
               {checkingAvailability && (
                 <p className="mt-3 text-sm text-stone-500">
-                  Checking availability…
+                  Checking availability...
+                </p>
+              )}
+
+              {availabilityError && (
+                <p
+                  role="alert"
+                  className="mt-3 rounded-lg bg-red-50 p-3 text-sm text-red-800"
+                >
+                  {availabilityError}
                 </p>
               )}
 
               {!checkingAvailability && availability && (
                 <div
-                  className={`mt-3 rounded-lg p-3 text-sm ${
+                  className={`mt-3 rounded-lg border p-4 ${
                     availability.available
-                      ? "bg-green-50 text-green-800"
-                      : "bg-amber-50 text-amber-900"
+                      ? "border-green-200 bg-green-50 text-green-900"
+                      : "border-amber-200 bg-amber-50 text-amber-950"
                   }`}
                   role="status"
                 >
-                  {availability.available
-                    ? `${availability.rooms_left} room(s) available for the selected dates.`
-                    : "There may not be enough rooms for the selected dates. You can still submit the request for staff review."}
+                  <p className="text-sm font-semibold">
+                    {availability.name} —{" "}
+                    {formatAvailabilityDateRange(
+                      form.arrival_date,
+                      form.departure_date,
+                    )}
+                  </p>
+
+                  <div className="mt-3 flex items-end gap-2">
+                    <span className="text-3xl font-bold tabular-nums">
+                      {availability.rooms_left} / {availability.total_rooms}
+                    </span>
+                    <span className="pb-1 text-sm">
+                      rooms available
+                    </span>
+                  </div>
+
+                  <p className="mt-2 text-sm">
+                    {availability.rooms_occupied}{" "}
+                    {availability.rooms_occupied === 1 ? "room" : "rooms"} occupied
+                    {" · "}
+                    {availability.rooms_left}{" "}
+                    {availability.rooms_left === 1 ? "room" : "rooms"} available
+                  </p>
+
+                  <p className="mt-1 text-sm">
+                    Each room accommodates {availability.capacity_per_room}{" "}
+                    {availability.capacity_per_room === 1 ? "person" : "people"}.
+                  </p>
+
+                  <p className="mt-2 text-base font-semibold">
+                    {availability.available_places}{" "}
+                    {availability.available_places === 1 ? "person" : "people"} available
+                  </p>
+
+                  {guestCount > 0 && !availability.available && (
+                    <p className="mt-2 text-sm">
+                      There may not be enough rooms for your group. You can
+                      still submit the request for staff review.
+                    </p>
+                  )}
                 </div>
               )}
             </div>
@@ -750,8 +991,11 @@ export default function Home() {
             <label className="block border-t border-stone-200 pt-6">
               <span className="mb-1.5 block text-sm font-medium">
                 Additional notes{" "}
-                <span className="font-normal text-stone-500">(optional)</span>
+                <span className="font-normal text-stone-500">
+                  (optional)
+                </span>
               </span>
+
               <textarea
                 rows={4}
                 maxLength={500}
@@ -762,6 +1006,7 @@ export default function Home() {
                 className="form-input resize-y"
                 placeholder="Share any information staff should know."
               />
+
               <span className="mt-1 block text-right text-xs text-stone-500">
                 {form.guest_notes.length}/500
               </span>
@@ -770,12 +1015,14 @@ export default function Home() {
             <button
               type="submit"
               disabled={
-                submitting || loadingCategories || categories.length === 0
+                submitting ||
+                loadingCategories ||
+                categories.length === 0
               }
               className="w-full rounded-xl bg-amber-800 px-5 py-3.5 font-semibold text-white transition hover:bg-amber-900 disabled:cursor-not-allowed disabled:opacity-50"
             >
               {submitting
-                ? "Submitting request…"
+                ? "Submitting request..."
                 : "Submit reservation request"}
             </button>
           </form>
@@ -784,8 +1031,13 @@ export default function Home() {
         <aside className="h-fit rounded-2xl border border-stone-200 bg-white p-5 shadow-sm sm:p-6">
           <div className="flex items-start justify-between gap-4">
             <div>
-              <p className="text-sm font-medium text-amber-800">Availability</p>
-              <h2 className="mt-1 text-xl font-semibold">Choose your dates</h2>
+              <p className="text-sm font-medium text-amber-800">
+                Availability
+              </p>
+
+              <h2 className="mt-1 text-xl font-semibold">
+                Choose your dates
+              </h2>
             </div>
 
             <div className="flex gap-1">
@@ -794,8 +1046,9 @@ export default function Home() {
                 onClick={() => changeMonth(-1)}
                 aria-label="Previous month"
                 className="calendar-nav"
+                disabled={!calendarMonth}
               >
-                ‹
+                &#8249;
               </button>
 
               <button
@@ -803,13 +1056,16 @@ export default function Home() {
                 onClick={() => changeMonth(1)}
                 aria-label="Next month"
                 className="calendar-nav"
+                disabled={!calendarMonth}
               >
-                ›
+                &#8250;
               </button>
             </div>
           </div>
 
-          <p className="mt-4 text-center font-semibold">{monthLabel}</p>
+          <p className="mt-4 text-center font-semibold">
+            {monthLabel}
+          </p>
 
           {!form.category_id && (
             <p className="mt-4 rounded-lg bg-stone-50 p-3 text-sm text-stone-600">
@@ -817,12 +1073,29 @@ export default function Home() {
             </p>
           )}
 
-          {form.category_id && loadingCalendar && (
-            <p className="mt-4 text-sm text-stone-500">Loading calendar…</p>
+          {form.category_id && !calendarMonth && (
+            <p className="mt-4 text-sm text-stone-500">
+              Initializing calendar...
+            </p>
           )}
 
-          {form.category_id && !loadingCalendar && (
+          {form.category_id && loadingCalendar && (
+            <p className="mt-4 text-sm text-stone-500">
+              Loading calendar...
+            </p>
+          )}
+
+          {form.category_id && calendarMonth && !loadingCalendar && (
             <div className="mt-4">
+              {calendarError && (
+                <p
+                  role="alert"
+                  className="mb-3 rounded-lg bg-red-50 p-3 text-sm text-red-800"
+                >
+                  {calendarError}
+                </p>
+              )}
+
               <div className="grid grid-cols-7 gap-1 text-center text-xs font-medium text-stone-500">
                 {["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map(
                   (day) => (
@@ -834,50 +1107,71 @@ export default function Home() {
               </div>
 
               <div className="grid grid-cols-7 gap-1">
-                {Array.from({ length: firstDayOffset }).map((_, index) => (
-                  <div key={`blank-${index}`} />
-                ))}
+                {Array.from({ length: firstDayOffset }).map(
+                  (_, index) => (
+                    <div key={`blank-${index}`} />
+                  ),
+                )}
 
-                {Array.from({ length: daysInMonth }, (_, index) => {
-                  const dayNumber = index + 1;
-                  const date = `${calendarMonth}-${String(dayNumber).padStart(2, "0")}`;
-                  const dayInfo = calendarDaysByDate.get(date);
-                  const isPast = date < today;
-                  const isArrival = form.arrival_date === date;
-                  const isDeparture = form.departure_date === date;
-                  const isSelected = isArrival || isDeparture;
+                {Array.from(
+                  { length: daysInMonth },
+                  (_, index) => {
+                    const dayNumber = index + 1;
 
-                  const isInRange =
-                    !!form.arrival_date &&
-                    !!form.departure_date &&
-                    date > form.arrival_date &&
-                    date < form.departure_date;
+                    const date = `${calendarMonth}-${String(
+                      dayNumber,
+                    ).padStart(2, "0")}`;
 
-                  return (
-                    <button
-                      key={date}
-                      type="button"
-                      disabled={isPast || !dayInfo}
-                      onClick={() => chooseCalendarDate(date)}
-                      title={
-                        dayInfo
-                          ? `${dayInfo.rooms_left} room(s) available`
-                          : "Availability not loaded"
-                      }
-                      className={[
-                        "calendar-day",
-                        isSelected ? "calendar-day-selected" : "",
-                        isInRange ? "calendar-day-range" : "",
-                        dayInfo?.status === "unavailable"
-                          ? "calendar-day-unavailable"
-                          : "",
-                        isPast || !dayInfo ? "calendar-day-disabled" : "",
-                      ].join(" ")}
-                    >
-                      {dayNumber}
-                    </button>
-                  );
-                })}
+                    const dayInfo = calendarDaysByDate.get(date);
+                    const isPast = date < today;
+
+                    const isArrival = form.arrival_date === date;
+                    const isDeparture = form.departure_date === date;
+                    const isSelected = isArrival || isDeparture;
+
+                    const isInRange =
+                      Boolean(form.arrival_date) &&
+                      Boolean(form.departure_date) &&
+                      date > form.arrival_date &&
+                      date < form.departure_date;
+
+                    return (
+                      <button
+                        key={date}
+                        type="button"
+                        disabled={isPast || !dayInfo}
+                        onClick={() => chooseCalendarDate(date)}
+                        title={
+                          dayInfo
+                            ? `${dayInfo.rooms_left} room(s) available`
+                            : "Availability not loaded"
+                        }
+                        className={[
+                          "calendar-day",
+                          dayInfo?.status === "limited"
+                            ? "calendar-day-limited"
+                            : "",
+                          dayInfo?.status === "unavailable"
+                            ? "calendar-day-unavailable"
+                            : "",
+                          isInRange ? "calendar-day-range" : "",
+                          isSelected ? "calendar-day-selected" : "",
+                          isPast || !dayInfo
+                            ? "calendar-day-disabled"
+                            : "",
+                        ].join(" ")}
+                                            >
+                        <span className="calendar-day-number">
+                          {dayNumber}
+                        </span>
+
+                        <span className="calendar-day-rooms">
+                          {dayInfo ? `${dayInfo.rooms_left} left` : "-"}
+                        </span>
+                      </button>
+                    );
+                  },
+                )}
               </div>
 
               <div className="mt-5 flex flex-wrap gap-x-4 gap-y-2 text-xs text-stone-600">
@@ -888,7 +1182,12 @@ export default function Home() {
 
                 <span className="inline-flex items-center gap-1.5">
                   <span className="h-3 w-3 rounded-full bg-amber-200" />
-                  Limited / unavailable
+                  Limited
+                </span>
+
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="h-3 w-3 rounded-full bg-red-200" />
+                  Unavailable
                 </span>
 
                 <span className="inline-flex items-center gap-1.5">
@@ -898,9 +1197,9 @@ export default function Home() {
               </div>
 
               <p className="mt-4 rounded-lg bg-stone-50 p-3 text-xs leading-5 text-stone-600">
-                Select an arrival date, then a departure date. The departure
-                date is not counted as an overnight stay. Availability can
-                change before staff approves the request.
+                Select an arrival date, then a departure date. The
+                departure date is not counted as an overnight stay.
+                Availability can change before staff approves the request.
               </p>
             </div>
           )}

@@ -5,7 +5,12 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { PGlite } from "@electric-sql/pglite";
 import { ZodError } from "zod";
-import { getAvailability, getCalendar, roomsNeeded } from "../src/lib/availability";
+import {
+  getAvailability,
+  getCalendar,
+  roomsNeeded,
+  getCalendarDayStatus,
+} from "../src/lib/availability";
 import { createReservation, lookupReservation } from "../src/lib/reservations";
 import { AppError } from "../src/lib/errors";
 import { todayInTemple } from "../src/lib/dates";
@@ -13,6 +18,14 @@ import { todayInTemple } from "../src/lib/dates";
 const db = new PGlite();
 let menId = "";
 let womenId = "";
+interface RoomCategoryRow {
+  id: string;
+  gender_restriction: string;
+}
+
+interface GuestRow {
+  id: string;
+}
 
 function plusDays(days: number): string {
   const d = new Date(Date.parse(todayInTemple()) + days * 86_400_000);
@@ -33,22 +46,63 @@ const base = () => ({
 before(async () => {
   await db.exec(readFileSync("db/migrations/001_init.sql", "utf8"));
   await db.exec(readFileSync("db/seed.sql", "utf8"));
-  const { rows } = await db.query<any>("SELECT id, gender_restriction FROM room_categories");
-  menId = rows.find((r: any) => r.gender_restriction === "male").id;
-  womenId = rows.find((r: any) => r.gender_restriction === "female").id;
+
+  const { rows } = await db.query<RoomCategoryRow>(
+    "SELECT id, gender_restriction FROM room_categories"
+  );
+
+  const men = rows.find((r) => r.gender_restriction === "male");
+  const women = rows.find((r) => r.gender_restriction === "female");
+
+  if (!men || !women) {
+    throw new Error("Could not find both men's and women's room categories in the test database.");
+  }
+
+  menId = men.id;
+  womenId = women.id;
 });
 
-async function approvedReservation(categoryId: string, arrival: string, departure: string, rooms: number) {
-  const g = await db.query(
-    `INSERT INTO guests (full_name, email, phone) VALUES ('Fixture', $1, '12345')
-     ON CONFLICT (email) DO UPDATE SET phone = '12345' RETURNING id`,
-    [`fixture-${Math.random()}@example.com`],
+async function approvedReservation(
+  categoryId: string,
+  arrival: string,
+  departure: string,
+  rooms: number
+) {
+  const g = await db.query<GuestRow>(
+    `INSERT INTO guests (full_name, email, phone)
+     VALUES ('Fixture', $1, '12345')
+     ON CONFLICT (email) DO UPDATE SET phone = '12345'
+     RETURNING id`,
+    [`fixture-${Math.random()}@example.com`]
   );
+
+  const guest = g.rows[0];
+
+  if (!guest) {
+    throw new Error("Could not create the test guest.");
+  }
+
   await db.query(
-    `INSERT INTO reservations (reference_code, guest_id, room_category_id, arrival_date, departure_date,
-       male_count, rooms_needed, status, is_available_on_submit)
+    `INSERT INTO reservations (
+       reference_code,
+       guest_id,
+       room_category_id,
+       arrival_date,
+       departure_date,
+       male_count,
+       rooms_needed,
+       status,
+       is_available_on_submit
+     )
      VALUES ($1, $2, $3, $4, $5, 1, $6, 'approved', true)`,
-    [`FX-${Math.random().toString(36).slice(2, 10)}`, (g.rows[0] as any).id, categoryId, arrival, departure, rooms],
+    [
+      `FX-${Math.random().toString(36).slice(2, 10)}`,
+      guest.id,
+      categoryId,
+      arrival,
+      departure,
+      rooms,
+    ]
   );
 }
 
@@ -97,6 +151,7 @@ test("calendar marks full days unavailable", async () => {
   const day = cats[0].days.find((d) => d.date === plusDays(60));
   assert.ok(day);
   assert.equal(day!.status, "unavailable");
+  assert.equal(day!.rooms_left, 0);
 });
 
 test("men's rooms reject women guests", async () => {
@@ -122,4 +177,17 @@ test("lookup needs the matching email", async () => {
   assert.equal(found.status, "pending");
   assert.equal(found.arrival_date, plusDays(30));
   await assert.rejects(lookupReservation(db, reference_code, "other@example.com"), (e: unknown) => e instanceof AppError && e.status === 404);
+});
+test("calendar classifies available, limited, and unavailable capacity", () => {
+  // Five-room category
+  assert.equal(getCalendarDayStatus(5, 5), "available");
+  assert.equal(getCalendarDayStatus(3, 5), "available");
+  assert.equal(getCalendarDayStatus(2, 5), "limited");
+  assert.equal(getCalendarDayStatus(1, 5), "limited");
+  assert.equal(getCalendarDayStatus(0, 5), "unavailable");
+
+  // Four-room category
+  assert.equal(getCalendarDayStatus(3, 4), "available");
+  assert.equal(getCalendarDayStatus(2, 4), "limited");
+  assert.equal(getCalendarDayStatus(0, 4), "unavailable");
 });
