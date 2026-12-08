@@ -1,5 +1,5 @@
 
-import { pool, withTransaction } from "@/lib/db";
+import { withTransaction } from "@/lib/db";
 import { requireAdministrator } from "@/lib/admin-auth";
 import { AppError } from "@/lib/errors";
 import { errorResponse } from "@/lib/http";

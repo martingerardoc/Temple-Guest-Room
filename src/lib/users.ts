@@ -21,6 +21,16 @@ export type ManagedUser = {
   created_at: string;
 };
 
+interface UserUpdateTarget {
+  id: string;
+  role: "admin" | "staff";
+  is_active: boolean;
+}
+
+interface AdminCountRow {
+  total: number;
+}
+
 function isUniqueViolation(error: unknown): boolean {
   return (
     typeof error === "object" &&
@@ -31,7 +41,7 @@ function isUniqueViolation(error: unknown): boolean {
 }
 
 export async function listUsers(db: Queryable): Promise<ManagedUser[]> {
-  const { rows } = await db.query(
+  const { rows } = await db.query<ManagedUser>(
     `SELECT id, name, email, role, is_active, created_at
      FROM users
      ORDER BY created_at DESC, name ASC`,
@@ -40,7 +50,7 @@ export async function listUsers(db: Queryable): Promise<ManagedUser[]> {
   return rows;
 }
 
-export async function createUser(db: Queryable, raw: unknown) {
+export async function createUser(db: Queryable, raw: unknown): Promise<ManagedUser> {
   const input = createUserInput.parse(raw);
 
   const passwordHash = await bcrypt.hash(
@@ -49,14 +59,20 @@ export async function createUser(db: Queryable, raw: unknown) {
   );
 
   try {
-    const { rows } = await db.query(
+    const { rows } = await db.query<ManagedUser>(
       `INSERT INTO users (name, email, password_hash, role)
        VALUES ($1, $2, $3, $4)
        RETURNING id, name, email, role, is_active, created_at`,
       [input.name, input.email, passwordHash, input.role],
     );
 
-    return rows[0];
+    const created = rows[0];
+
+    if (!created) {
+      throw new Error("User creation did not return the created user.");
+    }
+
+    return created;
   } catch (error) {
     if (isUniqueViolation(error)) {
       throw new AppError(409, "A user with this email already exists.");
@@ -71,7 +87,7 @@ export async function updateUser(
   targetUserId: string,
   currentAdminId: string,
   raw: unknown,
-) {
+): Promise<ManagedUser> {
   const input = updateUserInput.parse(raw);
 
   // This lock is held until the surrounding transaction commits or rolls back.
@@ -81,7 +97,7 @@ export async function updateUser(
     [ADMIN_USERS_LOCK],
   );
 
-  const { rows: targetRows } = await db.query(
+  const { rows: targetRows } = await db.query<UserUpdateTarget>(
     `SELECT id, role, is_active
      FROM users
      WHERE id = $1
@@ -116,7 +132,7 @@ export async function updateUser(
     (input.role === "staff" || input.is_active === false);
 
   if (willRemoveAdminPrivileges) {
-    const { rows: adminRows } = await db.query(
+    const { rows: adminRows } = await db.query<AdminCountRow>(
       `SELECT COUNT(*)::int AS total
        FROM users
        WHERE role = 'admin'
@@ -125,7 +141,7 @@ export async function updateUser(
       [targetUserId],
     );
 
-    if (adminRows[0].total < 1) {
+    if ((adminRows[0]?.total ?? 0) < 1) {
       throw new AppError(
         400,
         "At least one active administrator must remain.",
@@ -134,7 +150,7 @@ export async function updateUser(
   }
 
   try {
-    const { rows } = await db.query(
+    const { rows } = await db.query<ManagedUser>(
       `UPDATE users
        SET name = COALESCE($2, name),
            email = COALESCE($3, email),
@@ -151,7 +167,13 @@ export async function updateUser(
       ],
     );
 
-    return rows[0];
+    const updated = rows[0];
+
+    if (!updated) {
+      throw new AppError(404, "User not found.");
+    }
+
+    return updated;
   } catch (error) {
     if (isUniqueViolation(error)) {
       throw new AppError(409, "A user with this email already exists.");
@@ -160,4 +182,3 @@ export async function updateUser(
     throw error;
   }
 }
-
