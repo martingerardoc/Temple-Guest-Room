@@ -9,7 +9,8 @@
     "lint": "eslint",
     "db:migrate": "node --env-file=.env scripts/migrate.mjs",
     "db:seed": "node --env-file=.env scripts/seed.mjs",
-    "test": "tsx --test tests/reservations.test.ts tests/status.test.ts tests/admin.test.ts tests/users.test.ts"
+    "db:verify": "node --env-file=.env --import tsx scripts/verify-schema.ts",
+    "test": "tsx --test tests/reservations.test.ts tests/status.test.ts tests/admin.test.ts tests/schema.test.ts"
   },
   "dependencies": {
     "bcryptjs": "^3.0.3",
